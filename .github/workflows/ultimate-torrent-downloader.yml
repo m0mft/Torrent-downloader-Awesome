@@ -1,0 +1,645 @@
+name: Ultimate Torrent Downloader
+
+on:
+  workflow_dispatch:
+    inputs:
+      magnet_link:
+        description: 'Magnet Link, .torrent URL, or Direct HTTP/HTTPS File URL'
+        required: true
+      compression:
+        description: 'Archive format (7z is fastest & opens in WinRAR/7-Zip/Keka without apt overhead)'
+        required: true
+        default: '7z'
+        type: choice
+        options:
+          - 7z
+          - rar
+          - tar.zst
+          - tar.gz
+          - zip
+          - tar
+          - none
+      compression_level:
+        description: 'Compression level (store = instant split with 0 CPU wait; best for videos/games/ISOs)'
+        required: true
+        default: 'store'
+        type: choice
+        options:
+          - store
+          - fast
+          - normal
+      rar_split_size:
+        description: 'Split volume size in MB (e.g., 1900m, 1000m, 500m). Clamped to <=1900m for GitHub 2GB limit.'
+        required: false
+        default: '1900m'
+      free_disk_space:
+        description: 'Free ~45GB+ extra disk space in parallel while downloading starts'
+        required: false
+        type: boolean
+        default: true
+      stall_timeout_minutes:
+        description: 'Abort if stuck at 0 B/s for N minutes (0 = wait until job timeout)'
+        required: false
+        default: '30'
+
+jobs:
+  download-and-release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    permissions:
+      contents: write
+
+    steps:
+      - name: Tune Kernel Networking, Route Storage & Bootstrap Engine
+        env:
+          FREE_DISK: ${{ inputs.free_disk_space }}
+        run: |
+          set -euo pipefail
+
+          echo "=== 1. Tuning Linux Kernel TCP BBR & 64MB uTP/UDP Buffers ==="
+          sudo modprobe tcp_bbr 2>/dev/null || true
+          sudo sysctl -w \
+            net.core.default_qdisc=fq \
+            net.ipv4.tcp_congestion_control=bbr \
+            net.core.rmem_max=67108864 \
+            net.core.wmem_max=67108864 \
+            net.core.rmem_default=16777216 \
+            net.core.wmem_default=16777216 \
+            net.ipv4.tcp_rmem="4096 1048576 67108864" \
+            net.ipv4.tcp_wmem="4096 1048576 67108864" \
+            net.ipv4.udp_rmem_min=65536 \
+            net.ipv4.udp_wmem_min=65536 \
+            net.core.somaxconn=65535 \
+            net.core.netdev_max_backlog=65536 \
+            net.ipv4.ip_local_port_range="10240 65535" >/dev/null 2>&1 || true
+
+          echo "=== 2. Smart Dual-SSD Storage Routing ==="
+          df -h
+          ROOT_DEV=$(df -P / | awk 'NR==2 {print $1}')
+          MNT_DEV=$(df -P /mnt 2>/dev/null | awk 'NR==2 {print $1}' || echo "$ROOT_DEV")
+          MNT_FREE_MB=$(df -Pm /mnt 2>/dev/null | awk 'NR==2 {print $4}' || echo 0)
+
+          if [ "$MNT_DEV" != "$ROOT_DEV" ] && [ "$MNT_FREE_MB" -gt 40000 ]; then
+            echo "Dual-disk runner detected (/mnt has ${MNT_FREE_MB}MB free on separate SSD). Using /mnt for downloads & / for packaging!"
+            sudo mkdir -p /mnt/qb_downloads
+            sudo chown -R "$USER:$USER" /mnt/qb_downloads
+            DOWNLOAD_DIR="/mnt/qb_downloads"
+          else
+            echo "Single-disk runner detected. Routing workspace to fast temp storage."
+            DOWNLOAD_DIR="${RUNNER_TEMP}/qb_downloads"
+            mkdir -p "$DOWNLOAD_DIR"
+          fi
+          RELEASE_DIR="${RUNNER_TEMP}/release_assets"
+          mkdir -p "$RELEASE_DIR" "$HOME/bin" "$HOME/.config/qBittorrent"
+
+          echo "DOWNLOAD_DIR=$DOWNLOAD_DIR" >> "$GITHUB_ENV"
+          echo "RELEASE_DIR=$RELEASE_DIR" >> "$GITHUB_ENV"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+          echo "=== 3. Fetching Static qBittorrent-nox & 200+ Live Trackers in Parallel ==="
+          (
+            if ! curl -fsSL --connect-timeout 5 --max-time 20 \
+              "https://github.com/userdocs/qbittorrent-nox-static/releases/latest/download/x86_64-qbittorrent-nox" \
+              -o "$HOME/bin/qbittorrent-nox"; then
+              echo "Static binary fetch failed; falling back to apt..."
+              sudo apt-get update -qq && sudo apt-get install -y -qq qbittorrent-nox
+              ln -sf "$(command -v qbittorrent-nox)" "$HOME/bin/qbittorrent-nox"
+            fi
+            chmod +x "$HOME/bin/qbittorrent-nox"
+          ) &
+          PID_QB=$!
+
+          (
+            {
+              curl -fsSL --connect-timeout 3 --max-time 6 "https://cf.trackerslist.com/best.txt" 2>/dev/null || true
+              echo ""
+              curl -fsSL --connect-timeout 3 --max-time 6 "https://raw.githubusercontent.com/XIU2/TrackersListCollection/master/best.txt" 2>/dev/null || true
+              echo ""
+              curl -fsSL --connect-timeout 3 --max-time 6 "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_best.txt" 2>/dev/null || true
+              echo ""
+              curl -fsSL --connect-timeout 3 --max-time 6 "https://raw.githubusercontent.com/ngosang/trackerslist/master/trackers_all_udp.txt" 2>/dev/null || true
+              cat <<'FALLBACK_TRACKERS'
+
+          udp://tracker.opentrackr.org:1337/announce
+          udp://open.stealth.si:80/announce
+          udp://tracker.torrent.eu.org:451/announce
+          udp://tracker.openbittorrent.com:6969/announce
+          udp://exodus.desync.com:6969/announce
+          udp://open.demonii.com:1337/announce
+          udp://explodie.org:6969/announce
+          udp://tracker1.bt.moack.co.kr:80/announce
+          FALLBACK_TRACKERS
+            } | tr -d '\r' | sed 's/^[[:space:]]*//;s/[[:space:]]*$//' \
+              | (grep -E '^(udp|http|https|wss)://[^[:space:]]+$' || true) \
+              | awk '!seen[$0]++' > /tmp/trackers.txt
+          ) &
+          PID_TR=$!
+
+          wait "$PID_QB" "$PID_TR"
+          TRACKER_COUNT=$(wc -l < /tmp/trackers.txt | tr -d ' ')
+          echo "Loaded ${TRACKER_COUNT} unique live trackers."
+
+          BT_PORT=$(shuf -i 49152-65000 -n 1)
+          cat <<EOF > "$HOME/.config/qBittorrent/qBittorrent.conf"
+          [LegalNotice]
+          Accepted=true
+
+          [Preferences]
+          WebUI\Address=127.0.0.1
+          WebUI\Port=8080
+          WebUI\LocalHostAuth=false
+          WebUI\AuthSubnetWhitelistEnabled=true
+          WebUI\AuthSubnetWhitelist=127.0.0.1/32, ::1/128
+          WebUI\CSRFProtection=false
+          WebUI\HostHeaderValidation=false
+          WebUI\Username=admin
+          WebUI\Password_PBKDF2="@ByteArray(ARQ77eY1NUZaQsuDHbIMCA==:0WMRkYTUWVT9wVvdDtHAjU9b3b7uB8NR1Gur2hmQCvCDpm39Q+PsJRJPaCU51dEiz+dTzh8qbPsL8WkFljQYFQ==)"
+
+          [BitTorrent]
+          Session\DefaultSavePath=${DOWNLOAD_DIR}
+          Session\TempPathEnabled=false
+          Session\Port=${BT_PORT}
+          Session\QueueingSystemEnabled=false
+          Session\DHTEnabled=true
+          Session\PeXEnabled=true
+          Session\LSDEnabled=true
+          Session\BTProtocol=Both
+          Session\Encryption=0
+          Session\AnonymousMode=false
+          Session\AnnounceToAllTrackers=true
+          Session\AnnounceToAllTiers=true
+          Session\AsyncIOThreadsCount=16
+          Session\HashingThreadsCount=4
+          Session\DiskIOType=SimplePreadPwrite
+          Session\PieceExtentAffinity=true
+          Session\SuggestMode=true
+          Session\ConnectionSpeed=500
+          Session\SocketBacklogSize=3000
+          Session\MaxConnections=2000
+          Session\MaxConnectionsPerTorrent=500
+          Session\MaxUploads=-1
+          Session\MaxUploadsPerTorrent=-1
+          Session\GlobalDLSpeedLimit=0
+          Session\GlobalUPSpeedLimit=0
+          Session\RequestQueueSize=1000
+          Session\SendBufferWatermark=102400
+          Session\SendBufferLowWatermark=20480
+          Session\SendBufferWatermarkFactor=250
+          Session\PeerTurnover=4
+          Session\PeerTurnoverCutoff=90
+          Session\PeerTurnoverInterval=60
+          EOF
+
+          ulimit -n 1048576 2>/dev/null || ulimit -n 65535 || true
+          "$HOME/bin/qbittorrent-nox" -d
+
+          for _ in $(seq 1 50); do
+            if curl -fsS -c /tmp/qb.cookies \
+              --data-urlencode "username=admin" \
+              --data-urlencode "password=adminadmin" \
+              "http://127.0.0.1:8080/api/v2/auth/login" >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.2
+          done
+
+          PREFS_JSON=$(jq -cn \
+            --arg save_path "$DOWNLOAD_DIR" \
+            --arg trackers "$(cat /tmp/trackers.txt)" \
+            --argjson port "$BT_PORT" \
+            '{
+              save_path: $save_path,
+              temp_path_enabled: false,
+              listen_port: $port,
+              upnp: false,
+              random_port: false,
+              dl_limit: 0,
+              up_limit: 0,
+              max_connec: 2000,
+              max_connec_per_torrent: 500,
+              max_uploads: -1,
+              max_uploads_per_torrent: -1,
+              bittorrent_protocol: 0,
+              dht: true,
+              pex: true,
+              lsd: true,
+              encryption: 0,
+              anonymous_mode: false,
+              queueing_enabled: false,
+              announce_to_all_trackers: true,
+              announce_to_all_tiers: true,
+              async_io_threads: 16,
+              hashing_threads: 4,
+              disk_io_type: 3,
+              enable_piece_extent_affinity: true,
+              enable_upload_suggestions: true,
+              connection_speed: 500,
+              socket_backlog_size: 3000,
+              request_queue_size: 1000,
+              send_buffer_watermark: 102400,
+              send_buffer_low_watermark: 20480,
+              send_buffer_watermark_factor: 250,
+              peer_turnover: 4,
+              peer_turnover_cutoff: 90,
+              peer_turnover_interval: 60,
+              add_trackers_enabled: true,
+              add_trackers: $trackers
+            }')
+
+          curl -fsS -b /tmp/qb.cookies -X POST "http://127.0.0.1:8080/api/v2/app/setPreferences" \
+            --data-urlencode "json=${PREFS_JSON}"
+          echo "qBittorrent engine initialized on port ${BT_PORT}."
+
+      - name: Dispatch Download Immediately & Free Disk Space Concurrently
+        env:
+          INPUT_URL: ${{ inputs.magnet_link }}
+          FREE_DISK: ${{ inputs.free_disk_space }}
+        run: |
+          set -euo pipefail
+
+          # Classify input: magnet URI, HTTP->magnet redirect, .torrent file, or direct HTTP/HTTPS file
+          MODE=$(python3 - <<'PY'
+          import os, urllib.request, urllib.parse
+
+          url = os.environ["INPUT_URL"].strip()
+          if url.lower().startswith("magnet:"):
+              open("/tmp/resolved_magnet.txt", "w").write(url)
+              print("magnet")
+              raise SystemExit(0)
+
+          class NoMagnetRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  if newurl.lower().startswith("magnet:"):
+                      open("/tmp/resolved_magnet.txt", "w").write(newurl)
+                      raise RuntimeError("MAGNET_REDIRECT")
+                  return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+          opener = urllib.request.build_opener(NoMagnetRedirect)
+          req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+          try:
+              with opener.open(req, timeout=20) as resp:
+                  cl = int(resp.headers.get("Content-Length") or 0)
+                  ct = (resp.headers.get("Content-Type") or "").lower()
+                  if cl > 25 * 1024 * 1024:
+                      print("direct_http")
+                      raise SystemExit(0)
+                  data = resp.read(25 * 1024 * 1024 + 1)
+                  if len(data) <= 25 * 1024 * 1024 and data.startswith(b"d") and (b"4:info" in data or b"8:announce" in data):
+                      open("/tmp/task.torrent", "wb").write(data)
+                      print("torrent_file")
+                  else:
+                      print("direct_http")
+          except RuntimeError as e:
+              if str(e) == "MAGNET_REDIRECT":
+                  print("magnet")
+              else:
+                  raise
+          except Exception:
+              print("direct_http")
+          PY
+          )
+
+          echo "Detected source type: ${MODE}"
+          echo "DOWNLOAD_MODE=${MODE}" >> "$GITHUB_ENV"
+
+          if [ "$MODE" = "magnet" ] || [ "$MODE" = "torrent_file" ]; then
+            if [ "$MODE" = "magnet" ]; then
+              RESOLVED_MAGNET=$(cat /tmp/resolved_magnet.txt)
+              curl -fsS -b /tmp/qb.cookies -X POST "http://127.0.0.1:8080/api/v2/torrents/add" \
+                --data-urlencode "urls=${RESOLVED_MAGNET}" \
+                --data-urlencode "savepath=${DOWNLOAD_DIR}" \
+                --data-urlencode "sequentialDownload=false"
+            else
+              curl -fsS -b /tmp/qb.cookies -X POST "http://127.0.0.1:8080/api/v2/torrents/add" \
+                -F "torrents=@/tmp/task.torrent;type=application/x-bittorrent" \
+                -F "savepath=${DOWNLOAD_DIR}" \
+                -F "sequentialDownload=false"
+            fi
+
+            # Inject all 200+ trackers & force-start as soon as info entry registers
+            for _ in $(seq 1 40); do
+              HASH=$(curl -fsS -b /tmp/qb.cookies "http://127.0.0.1:8080/api/v2/torrents/info" | jq -r '.[0].hash // empty')
+              if [ -n "$HASH" ]; then
+                curl -fsS -b /tmp/qb.cookies -X POST "http://127.0.0.1:8080/api/v2/torrents/addTrackers" \
+                  --data-urlencode "hash=${HASH}" \
+                  --data-urlencode "urls=$(cat /tmp/trackers.txt)" >/dev/null 2>&1 || true
+                curl -fsS -b /tmp/qb.cookies -X POST "http://127.0.0.1:8080/api/v2/torrents/setForceStart" \
+                  --data-urlencode "hashes=${HASH}" \
+                  --data-urlencode "value=true" >/dev/null 2>&1 || true
+                echo "Swarm discovery active for hash: ${HASH}"
+                break
+              fi
+              sleep 0.25
+            done
+          fi
+
+          # Reclaim ~45GB+ in parallel WHILE DHT/trackers/peers are already ramping up!
+          if [ "$FREE_DISK" = "true" ]; then
+            echo "=== Reclaiming unused toolchain space in parallel ==="
+            for dir in \
+              /usr/local/lib/android \
+              /usr/share/dotnet \
+              /opt/ghc \
+              /usr/local/.ghcup \
+              /opt/hostedtoolcache \
+              /usr/share/swift \
+              /usr/local/share/powershell \
+              /usr/local/share/boost \
+              /opt/google; do
+              sudo rm -rf "$dir" &
+            done
+            sudo docker image prune --all --force >/dev/null 2>&1 &
+            wait
+            echo "=== Disk space after parallel cleanup ==="
+            df -h
+          fi
+
+      - name: Monitor & Accelerate Download
+        env:
+          INPUT_URL: ${{ inputs.magnet_link }}
+          STALL_TIMEOUT_MIN: ${{ inputs.stall_timeout_minutes }}
+        run: |
+          set -euo pipefail
+
+          if [ "$DOWNLOAD_MODE" = "direct_http" ]; then
+            echo "=== Direct HTTP/HTTPS URL detected: Launching 16-stream aria2c ==="
+            curl -fsS -b /tmp/qb.cookies -X POST "http://127.0.0.1:8080/api/v2/app/shutdown" >/dev/null 2>&1 || true
+            aria2c \
+              --dir="$DOWNLOAD_DIR" \
+              --max-connection-per-server=16 \
+              --split=16 \
+              --min-split-size=1M \
+              --file-allocation=none \
+              --continue=true \
+              --max-tries=10 \
+              --retry-wait=3 \
+              --summary-interval=5 \
+              --user-agent="Mozilla/5.0" \
+              "$INPUT_URL"
+            exit 0
+          fi
+
+          echo "=== Monitoring BitTorrent Swarm Progress ==="
+          STALL_SECONDS=0
+          REANNOUNCE_SECONDS=0
+          STALL_LIMIT_SEC=$(( ${STALL_TIMEOUT_MIN:-30} * 60 ))
+
+          while true; do
+            RESPONSE=$(curl -fsS -b /tmp/qb.cookies "http://127.0.0.1:8080/api/v2/torrents/info" || echo "[]")
+            if ! echo "$RESPONSE" | jq -e '.[0]' >/dev/null 2>&1; then
+              sleep 3
+              continue
+            fi
+
+            TRANSFER=$(curl -fsS -b /tmp/qb.cookies "http://127.0.0.1:8080/api/v2/transfer/info" || echo "{}")
+            DHT_NODES=$(echo "$TRANSFER" | jq -r '.dht_nodes // 0')
+            CONN_STATUS=$(echo "$TRANSFER" | jq -r '.connection_status // "unknown"')
+
+            read -r PROGRESS STATE SPEED_BPS UPSPEED_BPS SEEDS TOTAL_SEEDS PEERS TOTAL_PEERS DL_BYTES TOT_BYTES ETA < <(
+              echo "$RESPONSE" | jq -r '.[0] | [
+                (.progress // 0),
+                (.state // "unknown"),
+                (.dlspeed // 0),
+                (.upspeed // 0),
+                (.num_seeds // 0),
+                (.num_complete // 0),
+                (.num_leechs // 0),
+                (.num_incomplete // 0),
+                (.downloaded // 0),
+                (.total_size // 0),
+                (.eta // 8640000)
+              ] | @tsv'
+            )
+            NAME=$(echo "$RESPONSE" | jq -r '.[0].name // "resolving_metadata"')
+
+            awk -v st="$STATE" -v nm="$NAME" -v pr="$PROGRESS" \
+                -v dl="$SPEED_BPS" -v up="$UPSPEED_BPS" \
+                -v sd="$SEEDS" -v tsd="$TOTAL_SEEDS" \
+                -v pe="$PEERS" -v tpe="$TOTAL_PEERS" \
+                -v dlb="$DL_BYTES" -v totb="$TOT_BYTES" \
+                -v dht="$DHT_NODES" -v cs="$CONN_STATUS" -v eta="$ETA" \
+            'BEGIN {
+              eta_str = (eta > 0 && eta < 8640000) ? sprintf("%dm%02ds", int(eta/60), eta%60) : "--";
+              printf "[%s] \"%s\" | %.2f%% | DL: %.2f MB/s (UP: %.2f MB/s) | Seeds: %d(%d) | Peers: %d(%d) | DHT: %d (%s) | %.1f/%.1f MB | ETA: %s\n",
+                st, nm, pr*100, dl/1048576, up/1048576, sd, tsd, pe, tpe, dht, cs, dlb/1048576, totb/1048576, eta_str
+            }'
+
+            # Fail fast on unrecoverable errors
+            if [ "$STATE" = "error" ] || [ "$STATE" = "missingFiles" ]; then
+              echo "ERROR: qBittorrent reported terminal error state '${STATE}' (check disk space or torrent validity)."
+              exit 1
+            fi
+
+            # Verify true completion (do not interrupt final piece checking or file moving)
+            IS_COMPLETE=$(awk -v p="$PROGRESS" 'BEGIN { print (p >= 1.0) ? "yes" : "no" }')
+            if [ "$STATE" != "checkingDL" ] && [ "$STATE" != "checkingUP" ] && [ "$STATE" != "moving" ] && [ "$STATE" != "allocating" ]; then
+              if [ "$IS_COMPLETE" = "yes" ] || [ "$STATE" = "uploading" ] || [ "$STATE" = "stalledUP" ] || [ "$STATE" = "forcedUP" ] || [ "$STATE" = "queuedUP" ] || [ "$STATE" = "pausedUP" ]; then
+                echo "Download completed and verified!"
+                break
+              fi
+            fi
+
+            if [ "$SPEED_BPS" -eq 0 ]; then
+              STALL_SECONDS=$((STALL_SECONDS + 5))
+              REANNOUNCE_SECONDS=$((REANNOUNCE_SECONDS + 5))
+              if [ "$REANNOUNCE_SECONDS" -ge 25 ]; then
+                echo "0 B/s detected — triggering tracker + DHT re-announce & force-start..."
+                curl -fsS -b /tmp/qb.cookies -X POST "http://127.0.0.1:8080/api/v2/torrents/reannounce" --data "hashes=all" >/dev/null 2>&1 || true
+                curl -fsS -b /tmp/qb.cookies -X POST "http://127.0.0.1:8080/api/v2/torrents/setForceStart" --data "hashes=all&value=true" >/dev/null 2>&1 || true
+                REANNOUNCE_SECONDS=0
+              fi
+              if [ "$STALL_LIMIT_SEC" -gt 0 ] && [ "$STALL_SECONDS" -ge "$STALL_LIMIT_SEC" ]; then
+                echo "ERROR: Stalled at 0 B/s for ${STALL_TIMEOUT_MIN} minutes (no active reachable seeders)."
+                exit 1
+              fi
+            else
+              STALL_SECONDS=0
+              REANNOUNCE_SECONDS=0
+            fi
+
+            sleep 5
+          done
+
+          echo "Gracefully shutting down qBittorrent to flush disk write queues..."
+          curl -fsS -b /tmp/qb.cookies -X POST "http://127.0.0.1:8080/api/v2/app/shutdown" >/dev/null 2>&1 || true
+          for _ in $(seq 1 50); do
+            pgrep -x qbittorrent-nox >/dev/null 2>&1 || break
+            sleep 0.2
+          done
+          pkill -9 -x qbittorrent-nox 2>/dev/null || true
+          sync
+
+      - name: Multi-Core Package & Split Assets
+        env:
+          COMPRESSION_TYPE: ${{ inputs.compression }}
+          COMPRESSION_LEVEL: ${{ inputs.compression_level }}
+          RAW_SPLIT_SIZE: ${{ inputs.rar_split_size }}
+        run: |
+          set -euo pipefail
+
+          if [ ! -d "$DOWNLOAD_DIR" ] || [ -z "$(ls -A "$DOWNLOAD_DIR")" ]; then
+            echo "ERROR: Download directory '$DOWNLOAD_DIR' is empty!"
+            exit 1
+          fi
+
+          # Normalize split size in MiB, clamped safely to [50, 1900] for GitHub's 2 GiB asset limit
+          NUM_ONLY=$(echo "${RAW_SPLIT_SIZE:-1900m}" | tr -cd '0-9')
+          if echo "${RAW_SPLIT_SIZE:-}" | grep -qi 'g'; then
+            SPLIT_MB=$(( ${NUM_ONLY:-1} * 1024 ))
+          else
+            SPLIT_MB=${NUM_ONLY:-1900}
+          fi
+          [ "$SPLIT_MB" -gt 1900 ] && SPLIT_MB=1900
+          [ "$SPLIT_MB" -lt 50 ] && SPLIT_MB=50
+
+          TOTAL_DL_MB=$(du -sm "$DOWNLOAD_DIR" | cut -f1)
+          echo "=== Packaging ${TOTAL_DL_MB} MB | Format: ${COMPRESSION_TYPE} | Level: ${COMPRESSION_LEVEL} | Max Volume: ${SPLIT_MB} MiB ==="
+          ls -lah "$DOWNLOAD_DIR"
+
+          case "$COMPRESSION_LEVEL" in
+            store)  LVL_7Z=0; LVL_RAR=0; LVL_ZST=1; LVL_GZ=1 ;;
+            fast)   LVL_7Z=1; LVL_RAR=1; LVL_ZST=1; LVL_GZ=1 ;;
+            *)      LVL_7Z=5; LVL_RAR=3; LVL_ZST=3; LVL_GZ=6 ;;
+          esac
+
+          if [ "$COMPRESSION_TYPE" = "none" ]; then
+            # Preserve relative paths with '__' if nested folders have colliding filenames
+            while IFS= read -r -d '' file; do
+              rel="${file#"$DOWNLOAD_DIR"/}"
+              safe_name="${rel//\//__}"
+              dest="${RELEASE_DIR}/${safe_name}"
+              mv "$file" "$dest"
+              size_mb=$(du -sm "$dest" | cut -f1)
+              if [ "$size_mb" -gt "$SPLIT_MB" ]; then
+                echo "Splitting '${safe_name}' (${size_mb} MiB) into ${SPLIT_MB} MiB parts..."
+                split -b "${SPLIT_MB}M" -d -a 3 "$dest" "${dest}.part"
+                rm -f "$dest"
+              fi
+            done < <(find "$DOWNLOAD_DIR" -type f -print0)
+
+          elif [ "$COMPRESSION_TYPE" = "7z" ]; then
+            (
+              cd "$DOWNLOAD_DIR"
+              7z a -t7z -mx="${LVL_7Z}" -mmt=on -v"${SPLIT_MB}m" -sdel \
+                "${RELEASE_DIR}/release-archive.7z" .
+            )
+            if [ -f "${RELEASE_DIR}/release-archive.7z.001" ] && [ ! -f "${RELEASE_DIR}/release-archive.7z.002" ]; then
+              mv "${RELEASE_DIR}/release-archive.7z.001" "${RELEASE_DIR}/release-archive.7z"
+            fi
+
+          elif [ "$COMPRESSION_TYPE" = "zip" ]; then
+            (
+              cd "$DOWNLOAD_DIR"
+              7z a -tzip -mx="${LVL_7Z}" -mmt=on -v"${SPLIT_MB}m" -sdel \
+                "${RELEASE_DIR}/release-archive.zip" .
+            )
+            if [ -f "${RELEASE_DIR}/release-archive.zip.001" ] && [ ! -f "${RELEASE_DIR}/release-archive.zip.002" ]; then
+              mv "${RELEASE_DIR}/release-archive.zip.001" "${RELEASE_DIR}/release-archive.zip"
+            fi
+
+          elif [ "$COMPRESSION_TYPE" = "rar" ]; then
+            if ! command -v rar >/dev/null 2>&1; then
+              sudo add-apt-repository -y multiverse >/dev/null 2>&1 || true
+              sudo apt-get install -y -qq rar
+            fi
+            (
+              cd "$DOWNLOAD_DIR"
+              rar a -r -m"${LVL_RAR}" -mt"$(nproc)" -v"${SPLIT_MB}m" -df \
+                "${RELEASE_DIR}/release-archive.rar" .
+            )
+
+          elif [ "$COMPRESSION_TYPE" = "tar.zst" ]; then
+            if [ "$COMPRESSION_LEVEL" = "store" ]; then
+              ZSTD_CMD=(zstd -T0 --fast=4)
+            else
+              ZSTD_CMD=(zstd -T0 -"${LVL_ZST}")
+            fi
+            tar -C "$DOWNLOAD_DIR" -cf - . \
+              | "${ZSTD_CMD[@]}" \
+              | split -b "${SPLIT_MB}M" -d -a 3 - "${RELEASE_DIR}/release-archive.tar.zst.part"
+            if [ -f "${RELEASE_DIR}/release-archive.tar.zst.part000" ] && [ ! -f "${RELEASE_DIR}/release-archive.tar.zst.part001" ]; then
+              mv "${RELEASE_DIR}/release-archive.tar.zst.part000" "${RELEASE_DIR}/release-archive.tar.zst"
+            fi
+
+          elif [ "$COMPRESSION_TYPE" = "tar.gz" ]; then
+            tar -C "$DOWNLOAD_DIR" -cf - . \
+              | pigz -p "$(nproc)" -"${LVL_GZ}" \
+              | split -b "${SPLIT_MB}M" -d -a 3 - "${RELEASE_DIR}/release-archive.tar.gz.part"
+            if [ -f "${RELEASE_DIR}/release-archive.tar.gz.part000" ] && [ ! -f "${RELEASE_DIR}/release-archive.tar.gz.part001" ]; then
+              mv "${RELEASE_DIR}/release-archive.tar.gz.part000" "${RELEASE_DIR}/release-archive.tar.gz"
+            fi
+
+          elif [ "$COMPRESSION_TYPE" = "tar" ]; then
+            tar -C "$DOWNLOAD_DIR" -cf - . \
+              | split -b "${SPLIT_MB}M" -d -a 3 - "${RELEASE_DIR}/release-archive.tar.part"
+            if [ -f "${RELEASE_DIR}/release-archive.tar.part000" ] && [ ! -f "${RELEASE_DIR}/release-archive.tar.part001" ]; then
+              mv "${RELEASE_DIR}/release-archive.tar.part000" "${RELEASE_DIR}/release-archive.tar"
+            fi
+          fi
+
+          rm -rf "$DOWNLOAD_DIR"
+
+          # Generate SHA-256 checksum manifest
+          (
+            cd "$RELEASE_DIR"
+            sha256sum -- * > SHA256SUMS.txt
+          )
+
+          echo "=== Assets Ready for Parallel Upload ==="
+          ls -lh "$RELEASE_DIR"
+
+      - name: Parallel 8-Stream Release Upload with Auto-Retry
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMPRESSION_TYPE: ${{ inputs.compression }}
+        run: |
+          set -euo pipefail
+
+          TAG="release-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          TITLE="Download - Run #${GITHUB_RUN_NUMBER} (${GITHUB_RUN_ID})"
+
+          cat <<EOF > /tmp/release_notes.md
+          ### Download Artifacts
+          - **Format:** \`${COMPRESSION_TYPE}\`
+          - **Checksums:** Verify integrity with \`sha256sum -c SHA256SUMS.txt\`
+
+          #### Extraction Guide
+          - **\`.7z\` / \`.7z.001\`:** Open \`.7z\` or \`.7z.001\` directly with **7-Zip**, **WinRAR**, **NanaZip**, or **Keka** (\`7z x release-archive.7z.001\`).
+          - **\`.rar\` / \`.part1.rar\`:** Open \`.part1.rar\` (or \`.part01.rar\`) with **WinRAR** / **7-Zip** (\`unrar x release-archive.part1.rar\`).
+          - **\`.part000\` split streams:** Reassemble first on Linux/macOS (\`cat *.part* > joined_file\`) or Windows PowerShell (\`cmd /c "copy /b *.part* joined_file"\`).
+          EOF
+
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            gh release create "$TAG" \
+              --target "$GITHUB_SHA" \
+              --title "$TITLE" \
+              --notes-file /tmp/release_notes.md
+          fi
+
+          echo "=== Uploading assets across 8 concurrent streams ==="
+          find "$RELEASE_DIR" -maxdepth 1 -type f -print0 | sort -z | xargs -0 -n 1 -P 8 bash -c '
+            file="$1"
+            tag="$2"
+            base="$(basename "$file")"
+            for attempt in 1 2 3 4; do
+              echo "[Stream] Uploading ${base} (attempt ${attempt}/4)..."
+              if gh release upload "$tag" "$file" --clobber; then
+                echo "[Done] ${base}"
+                exit 0
+              fi
+              sleep $((attempt * 3))
+            done
+            echo "[Failed] Could not upload ${base} after 4 attempts"
+            exit 1
+          ' _ {} "$TAG"
+
+          RELEASE_URL=$(gh release view "$TAG" --json url -q '.url')
+          {
+            echo "## Download & Release Complete"
+            echo "- **Release Page:** [${TAG}](${RELEASE_URL})"
+            echo ""
+            echo "### Uploaded Files & SHA-256 Checksums"
+            echo '```text'
+            cat "${RELEASE_DIR}/SHA256SUMS.txt"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

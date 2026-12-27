@@ -591,6 +591,7 @@ jobs:
       - name: Parallel 8-Stream Release Upload with Auto-Retry
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
           COMPRESSION_TYPE: ${{ inputs.compression }}
         run: |
           set -euo pipefail
@@ -618,8 +619,8 @@ jobs:
 
           echo "=== Uploading assets across 8 concurrent streams ==="
           find "$RELEASE_DIR" -maxdepth 1 -type f -print0 | sort -z | xargs -0 -n 1 -P 8 bash -c '
-            file="$1"
-            tag="$2"
+            tag="$1"
+            file="$2"
             base="$(basename "$file")"
             for attempt in 1 2 3 4; do
               echo "[Stream] Uploading ${base} (attempt ${attempt}/4)..."
@@ -631,7 +632,7 @@ jobs:
             done
             echo "[Failed] Could not upload ${base} after 4 attempts"
             exit 1
-          ' _ {} "$TAG"
+          ' _ "$TAG"
 
           RELEASE_URL=$(gh release view "$TAG" --json url -q '.url')
           {
